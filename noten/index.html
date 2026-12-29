@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cE5B4x2Bs3064quDhaReQxj4j3Z+5cLJ7EhotX5axj4='; style-src 'sha256-HECNTDMVxEsoi0+irG+0Gb+rJjTGpM3XYXxBoexpdIk='; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Noten</title>
+<meta name="apple-mobile-web-app-title" content="Noten">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/180.png">
+<style>
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #14121f; color: #eee; font: 17px/1.5 system-ui, sans-serif; }
+main { width: min(22rem, 88vw); padding: 2rem 0; }
+h1 { font-size: 1.4rem; }
+input, button, a.app { box-sizing: border-box; width: 100%; padding: .8rem; border-radius: .7rem; font: inherit; }
+input { background: #221f33; color: #fff; border: 1px solid #555; text-align: center; text-transform: uppercase; }
+button { margin-top: .7rem; border: 0; background: #8be04e; color: #111; font-weight: 600; }
+button.leise { background: #332f4a; color: #eee; }
+a.app { display: block; margin: .7rem 0; background: #221f33; color: #fff; text-decoration: none; }
+a.app small { display: block; color: #aaa; }
+progress { width: 100%; }
+.fehler { color: #ffd54a; }
+</style>
+</head>
+<body>
+<main></main>
+<script>// Ladeseite. Ohne Code zeigt sie nur ein Eingabefeld.
+const APP = 'noten'; // leer = Startseite mit der Liste aller Apps
+const WURZEL = APP ? '../' : './';
+// Gemeinsam für Werkzeug (Node), Seite und Service Worker.
+//
+// Die Dateien sind mit einem zufälligen Hauptschlüssel verschlüsselt
+// (AES-256-GCM). Der steckt in schluessel.json, einmal pro Person mit deren
+// Code verpackt. Die Codes haben rund 99 Bit Zufall, lassen sich also auch mit
+// heruntergeladenen Dateien nicht durchprobieren.
+const ZEICHEN = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // ohne 0/O, 1/I/L
+const CODE_LAENGE = 20;
+
+const normal = (code) => String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const text = (s) => new TextEncoder().encode(s);
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+async function sha256(bytes) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// [zweck] wird mitgeprüft: eine Datei lässt sich nicht als eine andere ausgeben.
+async function verschluesseln(key, bytes, zweck) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: text(zweck) }, key, bytes),
+  );
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv);
+  out.set(ct, 12);
+  return out;
+}
+
+async function entschluesseln(key, bytes, zweck) {
+  const b = new Uint8Array(bytes);
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b.subarray(0, 12), additionalData: text(zweck) },
+      key,
+      b.subarray(12),
+    ),
+  );
+}
+
+const hauptSchluessel = (bytes) =>
+  crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+
+async function personenSchluessel(code, salz) {
+  const k = await crypto.subtle.importKey('raw', text(normal(code)), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: unb64(salz), info: text('pwa-hub person') },
+    k,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+// Hauptschlüssel zum Code, null = Code gilt nicht (mehr).
+async function oeffnen(code, schluessel) {
+  if (normal(code).length !== CODE_LAENGE) return null;
+  const k = await personenSchluessel(code, schluessel.salz);
+  for (const u of schluessel.umschlaege) {
+    try {
+      return await hauptSchluessel(await entschluesseln(k, unb64(u), 'umschlag'));
+    } catch {
+      // Umschlag von jemand anderem
+    }
+  }
+  return null;
+}
+
+// Code auf dem Gerät merken. IndexedDB, weil auch der Service Worker ihn
+// braucht. Gilt für alle Apps unter dieser Adresse.
+function speicher(modus, f) {
+  return new Promise((ok, fehler) => {
+    const auf = indexedDB.open('pwa-hub', 1);
+    auf.onupgradeneeded = () => auf.result.createObjectStore('kv');
+    auf.onerror = () => fehler(auf.error);
+    auf.onsuccess = () => {
+      const db = auf.result;
+      const tx = db.transaction('kv', modus);
+      const r = f(tx.objectStore('kv'));
+      tx.oncomplete = () => (db.close(), ok(r.result));
+      tx.onerror = () => (db.close(), fehler(tx.error));
+    };
+  });
+}
+const codeLesen = () => speicher('readonly', (s) => s.get('code'));
+const codeMerken = (code) => speicher('readwrite', (s) => s.put(normal(code), 'code'));
+
+const main = document.querySelector('main');
+
+function bau(tag, eig = {}, ...kinder) {
+  const e = Object.assign(document.createElement(tag), eig);
+  e.append(...kinder);
+  return e;
+}
+const zeige = (...k) => main.replaceChildren(...k);
+
+async function ausAdresse() {
+  // Was hinter # steht, schickt der Browser nicht an den Server.
+  const code = new URLSearchParams(location.hash.slice(1)).get('k');
+  if (!code) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  await codeMerken(code);
+}
+
+function frage(fehler) {
+  const feld = bau('input', {
+    placeholder: 'Code',
+    autocomplete: 'off',
+    autocapitalize: 'characters',
+    spellcheck: false,
+  });
+  feld.setAttribute('aria-label', 'Code');
+  const form = bau('form', {}, feld, bau('button', { textContent: 'Weiter' }));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    await codeMerken(feld.value);
+    start();
+  };
+  zeige(...(fehler ? [bau('p', { className: 'fehler', textContent: fehler })] : []), form);
+}
+
+const istIOS = () =>
+  /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const installiert = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+
+// Auf dem iPhone hat die installierte App einen eigenen Speicher. Deshalb erst
+// auf den Home-Bildschirm, dann dort den Code einfügen.
+function iosAnleitung(code) {
+  const kopieren = bau('button', { textContent: '1. Code kopieren' });
+  kopieren.onclick = async () => {
+    await navigator.clipboard.writeText(code.match(/.{1,5}/g).join('-'));
+    kopieren.textContent = '1. Code kopiert ✓';
+  };
+  const trotzdem = bau('button', { className: 'leise', textContent: 'Ohne Installieren öffnen' });
+  trotzdem.onclick = laden;
+  zeige(
+    bau('h1', { textContent: 'Auf dem iPhone installieren' }),
+    kopieren,
+    bau('p', { textContent: '2. Unten in Safari auf Teilen (□↑) tippen, dann „Zum Home-Bildschirm“.' }),
+    bau('p', { textContent: '3. Das neue Symbol öffnen und den Code einfügen.' }),
+    trotzdem,
+  );
+}
+
+async function liste(key) {
+  const r = await fetch('katalog.bin', { cache: 'no-cache' });
+  if (!r.ok) throw new Error('katalog');
+  const apps = JSON.parse(
+    new TextDecoder().decode(await entschluesseln(key, await r.arrayBuffer(), 'katalog')),
+  );
+  zeige(
+    ...apps.map((a) =>
+      bau('a', { className: 'app', href: `${a.id}/` }, a.name, bau('small', { textContent: a.text })),
+    ),
+  );
+  if (!apps.length) zeige(bau('p', { textContent: 'Noch nichts da.' }));
+}
+
+function neuLaden() {
+  // Sicherung gegen endloses Neuladen
+  const n = Number(sessionStorage.getItem('hub-versuche') ?? 0) + 1;
+  sessionStorage.setItem('hub-versuche', n);
+  if (n <= 3) return location.reload();
+  sessionStorage.removeItem('hub-versuche');
+  hinweis('Das klappt gerade nicht. Schließ alles und versuch es noch mal.');
+}
+
+function hinweis(t) {
+  const knopf = bau('button', { textContent: 'Noch mal' });
+  knopf.onclick = () => location.reload();
+  zeige(bau('p', { className: 'fehler', textContent: t }), knopf);
+}
+
+async function laden() {
+  if (!('serviceWorker' in navigator)) {
+    return hinweis('Dieser Browser kann das nicht. Nimm Chrome oder Safari, nicht im privaten Modus.');
+  }
+  const balken = bau('progress');
+  zeige(bau('p', { textContent: 'Wird geladen …' }), balken);
+  new BroadcastChannel(`pwa-hub:${APP}`).onmessage = (e) => {
+    balken.max = e.data.gesamt;
+    balken.value = e.data.fertig;
+  };
+  const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  if (!reg.active) {
+    const w = reg.installing ?? reg.waiting;
+    await new Promise((ok, fehler) => {
+      const schau = () => {
+        if (w.state === 'activated') ok();
+        if (w.state === 'redundant') fehler(new Error('Laden abgebrochen'));
+      };
+      w.addEventListener('statechange', schau);
+      schau();
+    });
+  }
+  const antwort = await new Promise((ok) => {
+    const c = new MessageChannel();
+    c.port1.onmessage = (e) => ok(e.data);
+    reg.active.postMessage('fuellen', [c.port2]);
+  });
+  // Alte Version ohne Speicher, deren Dateien es nicht mehr gibt: neu anfangen
+  if (antwort !== 'ok') await reg.unregister();
+  neuLaden();
+}
+
+async function start() {
+  await ausAdresse();
+  const code = await codeLesen();
+  if (!code) return frage();
+  let key;
+  try {
+    const r = await fetch(`${WURZEL}schluessel.json`, { cache: 'no-cache' });
+    if (!r.ok) throw new Error(r.status);
+    key = await oeffnen(code, await r.json());
+  } catch {
+    return hinweis('Keine Verbindung.');
+  }
+  if (!key) return frage('Der Code passt nicht. Vertippt?');
+  try {
+    if (!APP) await liste(key);
+    else if (istIOS() && !installiert()) iosAnleitung(code);
+    else await laden();
+  } catch (e) {
+    console.warn(e);
+    hinweis('Das hat nicht geklappt. Hast du Netz?');
+  }
+}
+addEventListener('hashchange', start);
+start();
+</script>
+</body>
+</html>
